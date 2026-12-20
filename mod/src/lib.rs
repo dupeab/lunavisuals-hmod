@@ -3,18 +3,20 @@
 //! * A rebindable "Open menu" key (default Right Shift) registered in Options > Controls. On a phone, add a
 //!   Custom Button in Starling's Touch Controls that holds/toggles this mod's key.
 //! * A touch-friendly menu screen: tabs (Visuals / World / Combat / HUD / Settings), tap toggles, drag sliders,
-//!   swipe to scroll. Built from the `ScreenWidget` + `mod_screen_open` pattern in Sunrise's widget_screen example.
+//!   swipe to scroll. Drawn in `screen_render_post`, driven by the `screen_mouse_*_pre` hooks (the API of the
+//!   Sunrise build 9425651 that cargo-sunrise-mod pins; it has no ScreenWidget trait).
 //! * Features wired so far: watermark HUD, orange fog tint, optional player glow.
 //! Mod id in `sunrise-mod.toml` MUST be `lunavisuals` (it names the screen, see ID).
-use mod_api::client::widgets::ScreenWidget;
 use mod_api::prelude::*;
 use mod_api::{
-    self, ClientHost, ComputeFogColorEvent, DrawContext, EntityOutlineEvent, Hooks, InputKeyEvent, KeyAction,
-    KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent, ScreenInitPostEvent,
+    self, ClientHost, ClientTickPreEvent, ComputeFogColorEvent, DrawContext, EntityOutlineEvent, Flow, Hooks,
+    InputKeyEvent, KeyAction, KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent,
+    ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-    Arc, Mutex,
+    Mutex,
 };
 
 const ID: &str = "lunavisuals";
@@ -99,7 +101,7 @@ fn rows(tab: usize) -> Vec<Row> {
 }
 
 #[derive(Default)]
-struct Ui { tab: usize, scroll: f32, press: Option<[f32; 2]>, moved: f32, slider: Option<usize> }
+struct Ui { tab: usize, scroll: f32, size: [f32; 2], press: bool, moved: f32, slider: Option<usize> }
 
 // ---------------------------------------------------------------- layout
 const HEADER: f32 = 22.0;
@@ -115,10 +117,7 @@ fn content(p: [f32; 4]) -> (f32, f32) { (p[1] + HEADER + TAB_H + 4.0, p[1] + p[3
 fn inside(m: [f32; 2], r: [f32; 4]) -> bool { m[0] >= r[0] && m[0] <= r[0] + r[2] && m[1] >= r[1] && m[1] <= r[1] + r[3] }
 
 fn menu_key(host: &dyn ClientHost) -> String {
-    host.mod_key_mapping(ID, "menu")
-        .ok()
-        .and_then(|m| host.mod_key_mapping_binding(m).ok().map(|(k, _)| k.to_owned()))
-        .unwrap_or_else(|| DEFAULT_KEY.to_owned())
+    host.mod_key(ID, "menu").map(|(k, _)| k).unwrap_or_else(|| DEFAULT_KEY.to_owned())
 }
 fn pretty_key(k: &str) -> String { k.trim_start_matches("key.keyboard.").trim_start_matches("key.").replace('.', " ").to_uppercase() }
 
@@ -138,35 +137,30 @@ fn crescent(d: &mut dyn DrawContext, cx: f32, cy: f32, r: f32, col: u32) {
     }
 }
 
-// ---------------------------------------------------------------- the menu widget (whole screen)
-struct Menu { state: Arc<State>, ui: Arc<Mutex<Ui>>, origin: [f32; 2], size: [f32; 2] }
+// ---------------------------------------------------------------- the mod
+#[derive(Default)]
+struct Mod { state: State, ui: Mutex<Ui>, close: AtomicBool }
 
-impl Menu {
-    fn row_rect(&self, p: [f32; 4], i: usize, scroll: f32) -> [f32; 4] {
-        let (top, _) = content(p);
-        [p[0] + 6.0, top + i as f32 * ROW_H - scroll, p[2] - 12.0, ROW_H - 3.0]
-    }
-    fn max_scroll(&self, p: [f32; 4], n: usize) -> f32 {
-        let (top, bot) = content(p);
-        (n as f32 * ROW_H - (bot - top)).max(0.0)
-    }
-    fn slider_value(r: [f32; 4], mx: f32) -> f32 { ((mx - (r[0] + 8.0)) / (r[2] - 16.0)).clamp(0.0, 1.0) }
-    fn slider_track(r: [f32; 4]) -> [f32; 4] { [r[0] + 8.0, r[1] + 17.0, r[2] - 16.0, 4.0] }
+fn row_rect(p: [f32; 4], i: usize, scroll: f32) -> [f32; 4] {
+    let (top, _) = content(p);
+    [p[0] + 6.0, top + i as f32 * ROW_H - scroll, p[2] - 12.0, ROW_H - 3.0]
+}
+fn max_scroll(p: [f32; 4], n: usize) -> f32 { let (top, bot) = content(p); (n as f32 * ROW_H - (bot - top)).max(0.0) }
+fn slider_value(r: [f32; 4], mx: f32) -> f32 { ((mx - (r[0] + 8.0)) / (r[2] - 16.0)).clamp(0.0, 1.0) }
+fn slider_track(r: [f32; 4]) -> [f32; 4] { [r[0] + 8.0, r[1] + 17.0, r[2] - 16.0, 4.0] }
 
-    fn tap(&self, host: &mut dyn ClientHost, ui: &mut Ui, m: [f32; 2]) {
-        let p = panel(self.size);
-        if !inside(m, p) { let _ = host.close_screen(); return; }
-        // tabs
+impl Mod {
+    fn tap(&self, ui: &mut Ui, m: [f32; 2]) {
+        let p = panel(ui.size);
+        if !inside(m, p) { self.close.store(true, Relaxed); return; }
         let tw = p[2] / 5.0;
         for t in 0..5 {
             if inside(m, [p[0] + tw * t as f32, p[1] + HEADER, tw, TAB_H]) { ui.tab = t; ui.scroll = 0.0; return; }
         }
-        // rows
         let (top, bot) = content(p);
         if m[1] < top || m[1] > bot { return; }
         for (i, row) in rows(ui.tab).iter().enumerate() {
-            let r = self.row_rect(p, i, ui.scroll);
-            if !inside(m, r) { continue; }
+            if !inside(m, row_rect(p, i, ui.scroll)) { continue; }
             match &row.kind {
                 Kind::Toggle(get, set) => set(&self.state, !get(&self.state)),
                 Kind::Reset => self.state.reset(),
@@ -175,17 +169,12 @@ impl Menu {
             return;
         }
     }
-}
 
-impl ScreenWidget for Menu {
-    fn bounds(&self) -> [f32; 4] { [self.origin[0], self.origin[1], self.size[0], self.size[1]] }
+    fn draw_menu(&self, host: &dyn ClientHost, d: &mut dyn DrawContext, ui: &Ui) {
+        let size = ui.size;
+        let p = panel(size);
+        d.fill([0.0, 0.0, size[0], size[1]], 0x7000_0000); // dim the world
 
-    fn render(&mut self, host: &dyn ClientHost, d: &mut dyn DrawContext, _mouse: [f32; 2], _hov: bool, _foc: bool, _pt: f32) {
-        let Ok(ui) = self.ui.lock() else { return };
-        let p = panel(self.size);
-        d.fill([0.0, 0.0, self.size[0], self.size[1]], 0x7000_0000); // dim the world
-
-        // glow + glass body + header
         for i in (1..=3).rev() {
             let e = i as f32;
             d.fill([p[0] - e, p[1] - e, p[2] + 2.0 * e, p[3] + 2.0 * e], (((0x16 * (4 - i)) as u32) << 24) | 0x00FF_6B00);
@@ -194,9 +183,9 @@ impl ScreenWidget for Menu {
         crescent(d, p[0] + 12.0, p[1] + HEADER * 0.5, 6.0, AMBER);
         d.text("LunaVisuals", [p[0] + 24.0, p[1] + 7.0], TEXT, true);
         let hint = format!("{} closes", pretty_key(&menu_key(host)));
-        d.text_scaled(&hint, [p[0] + p[2] - d.text_width(&hint) * 0.7 - 6.0, p[1] + 9.0], 0.7, DIM, false);
+        let hw = d.text_width(&hint) * 0.7;
+        d.text_scaled(&hint, [p[0] + p[2] - hw - 6.0, p[1] + 9.0], 0.7, DIM, false);
 
-        // tabs
         let tw = p[2] / 5.0;
         for (t, name) in TABS.iter().enumerate() {
             let cx = p[0] + tw * (t as f32 + 0.5);
@@ -204,14 +193,13 @@ impl ScreenWidget for Menu {
             if t == ui.tab { d.fill_gradient([p[0] + tw * t as f32 + 4.0, p[1] + HEADER + TAB_H - 2.0, tw - 8.0, 2.0], ORANGE, AMBER); }
         }
 
-        // rows (only rows fully inside the content area are drawn)
         let (top, bot) = content(p);
         for (i, row) in rows(ui.tab).iter().enumerate() {
-            let r = self.row_rect(p, i, ui.scroll);
-            if r[1] < top - 1.0 || r[1] + r[3] > bot + 1.0 { continue; }
+            let r = row_rect(p, i, ui.scroll);
+            if r[1] < top - 1.0 || r[1] + r[3] > bot + 1.0 { continue; } // only fully visible rows
             let on = matches!(&row.kind, Kind::Toggle(get, _) if get(&self.state));
             d.fill(r, ROW_BG);
-            if on { d.fill_gradient([r[0], r[1], r[2], r[3]], 0x30FF_6B00, 0x08FF_6B00); d.fill([r[0], r[1], 2.0, r[3]], ORANGE); }
+            if on { d.fill_gradient(r, 0x30FF_6B00, 0x08FF_6B00); d.fill([r[0], r[1], 2.0, r[3]], ORANGE); }
             let soon = matches!(row.kind, Kind::Soon);
             d.text(row.name, [r[0] + 6.0, r[1] + 3.0], if soon { DIM } else { TEXT }, false);
             match &row.kind {
@@ -223,82 +211,22 @@ impl ScreenWidget for Menu {
                     if !row.desc.is_empty() { d.text_scaled(row.desc, [r[0] + 6.0, r[1] + 14.0], 0.7, DIM, false); }
                 }
                 Kind::Slider(get, _) => {
-                    let t = Self::slider_track(r);
+                    let t = slider_track(r);
                     let v = get(&self.state);
                     d.fill(t, TRACK_OFF);
                     d.fill_gradient([t[0], t[1], t[2] * v, t[3]], ORANGE, AMBER);
                     d.fill([t[0] + t[2] * v - 2.0, t[1] - 3.0, 4.0, t[3] + 6.0], 0xFFFF_FFFF);
                     let s = format!("{:.0}%", v * 100.0);
-                    d.text_scaled(&s, [r[0] + r[2] - d.text_width(&s) * 0.8 - 6.0, r[1] + 4.0], 0.8, AMBER, false);
+                    let sw = d.text_width(&s) * 0.8;
+                    d.text_scaled(&s, [r[0] + r[2] - sw - 6.0, r[1] + 4.0], 0.8, AMBER, false);
                 }
-                Kind::Soon => { d.text_scaled(&format!("{} - soon", row.desc), [r[0] + 6.0, r[1] + 14.0], 0.7, DIM, false); }
-                Kind::Info => { d.text(&pretty_key(&menu_key(host)), [r[0] + 6.0, r[1] + 14.0], AMBER, false); }
-                Kind::Reset => { d.text_scaled(row.desc, [r[0] + 6.0, r[1] + 14.0], 0.7, DIM, false); }
+                Kind::Soon => d.text_scaled(&format!("{} - soon", row.desc), [r[0] + 6.0, r[1] + 14.0], 0.7, DIM, false),
+                Kind::Info => d.text(&pretty_key(&menu_key(host)), [r[0] + 6.0, r[1] + 14.0], AMBER, false),
+                Kind::Reset => d.text_scaled(row.desc, [r[0] + 6.0, r[1] + 14.0], 0.7, DIM, false),
             }
         }
-    }
-
-    fn mouse_clicked(&mut self, host: &mut dyn ClientHost, m: [f32; 2], button: i32, _mods: u32, _dbl: bool) -> bool {
-        if button != 0 { return false; }
-        let Ok(mut ui) = self.ui.lock() else { return true };
-        ui.press = Some(m);
-        ui.moved = 0.0;
-        ui.slider = None;
-        // a press on a slider row starts a slider drag immediately
-        let p = panel(self.size);
-        let (top, bot) = content(p);
-        if m[1] >= top && m[1] <= bot {
-            for (i, row) in rows(ui.tab).iter().enumerate() {
-                let r = self.row_rect(p, i, ui.scroll);
-                if let Kind::Slider(_, set) = &row.kind {
-                    if inside(m, r) { set(&self.state, Self::slider_value(r, m[0])); ui.slider = Some(i); }
-                }
-            }
-        }
-        let _ = host;
-        true
-    }
-
-    fn mouse_dragged(&mut self, _host: &mut dyn ClientHost, m: [f32; 2], _button: i32, delta: [f32; 2], _mods: u32) -> bool {
-        let Ok(mut ui) = self.ui.lock() else { return true };
-        ui.moved += delta[0].abs() + delta[1].abs();
-        let p = panel(self.size);
-        if let Some(i) = ui.slider {
-            if let Some(Row { kind: Kind::Slider(_, set), .. }) = rows(ui.tab).get(i) {
-                set(&self.state, Self::slider_value(self.row_rect(p, i, ui.scroll), m[0]));
-            }
-        } else {
-            let max = self.max_scroll(p, rows(ui.tab).len());
-            ui.scroll = (ui.scroll - delta[1]).clamp(0.0, max);
-        }
-        true
-    }
-
-    fn mouse_released(&mut self, host: &mut dyn ClientHost, m: [f32; 2], button: i32, _mods: u32) -> bool {
-        if button != 0 { return false; }
-        let Ok(mut ui) = self.ui.lock() else { return true };
-        let was_slider = ui.slider.take().is_some();
-        if !was_slider && ui.press.take().is_some() && ui.moved < 4.0 { self.tap(host, &mut ui, m); }
-        ui.press = None;
-        true
-    }
-
-    fn mouse_scrolled(&mut self, _host: &mut dyn ClientHost, _m: [f32; 2], scroll: [f64; 2], _mods: u32) -> bool {
-        let Ok(mut ui) = self.ui.lock() else { return true };
-        let max = self.max_scroll(panel(self.size), rows(ui.tab).len());
-        ui.scroll = (ui.scroll - scroll[1] as f32 * 12.0).clamp(0.0, max);
-        true
-    }
-
-    fn key_pressed(&mut self, host: &mut dyn ClientHost, key: &str, repeat: bool, _mods: u32) -> bool {
-        if !repeat && key == menu_key(&*host) { let _ = host.close_screen(); return true; }
-        false
     }
 }
-
-// ---------------------------------------------------------------- the mod
-#[derive(Default)]
-struct Mod { state: Arc<State>, ui: Arc<Mutex<Ui>> }
 
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
@@ -307,22 +235,87 @@ impl Hooks for Mod {
         registrar.register_key_mapping(KeyRegistration::new("menu", DEFAULT_KEY));
     }
 
-    /// Open the menu when the bound key is pressed in a world.
+    /// Press the bound key to open the menu (and again to close it).
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
-        if event.action == KeyAction::Press && host.playing() && host.mod_screen() != Some(ID) && event.key == menu_key(&*host) {
-            if let Ok(mut ui) = self.ui.lock() { ui.scroll = 0.0; ui.press = None; ui.slider = None; }
+        if event.action != KeyAction::Press || event.key != menu_key(&*host) { return; }
+        if host.mod_screen() == Some(ID) {
+            host.mod_screen_close(ID);
+        } else if host.playing() {
+            if let Ok(mut ui) = self.ui.lock() { ui.scroll = 0.0; ui.press = false; ui.slider = None; }
             host.mod_screen_open(ID);
         }
     }
 
-    /// Mount the menu widget when our screen initialises (also after a resize).
-    fn screen_init_post(&self, host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
+    /// Screen hooks only see `&dyn ClientHost`, so they ask for the close here.
+    fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
+        if self.close.swap(false, Relaxed) && host.mod_screen() == Some(ID) { host.mod_screen_close(ID); }
+    }
+
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
         if host.mod_screen() != Some(ID) { return; }
-        let [x, y, w, h] = event.screen.rect;
-        let id = event.widgets.add_widget(Box::new(Menu {
-            state: Arc::clone(&self.state), ui: Arc::clone(&self.ui), origin: [x, y], size: [w, h],
-        }));
-        event.widgets.set_initial_focus(id);
+        let d: &mut dyn DrawContext = &mut *event.draw;
+        let Ok(mut ui) = self.ui.lock() else { return };
+        ui.size = d.size();
+        self.draw_menu(host, d, &ui);
+    }
+
+    fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+        if host.mod_screen() != Some(ID) { return Flow::Continue; }
+        let m = event.screen.mouse;
+        if event.button != 0 { return Flow::Cancel; }
+        let Ok(mut ui) = self.ui.lock() else { return Flow::Cancel };
+        ui.press = true;
+        ui.moved = 0.0;
+        ui.slider = None;
+        // pressing a slider row starts a slider drag at once
+        let p = panel(ui.size);
+        let (top, bot) = content(p);
+        if m[1] >= top && m[1] <= bot {
+            for (i, row) in rows(ui.tab).iter().enumerate() {
+                let r = row_rect(p, i, ui.scroll);
+                if let Kind::Slider(_, set) = &row.kind {
+                    if inside(m, r) { set(&self.state, slider_value(r, m[0])); ui.slider = Some(i); }
+                }
+            }
+        }
+        Flow::Cancel
+    }
+
+    fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        if host.mod_screen() != Some(ID) { return Flow::Continue; }
+        let (m, dx, dy) = (event.screen.mouse, event.delta[0] as f32, event.delta[1] as f32);
+        let Ok(mut ui) = self.ui.lock() else { return Flow::Cancel };
+        ui.moved += dx.abs() + dy.abs();
+        let p = panel(ui.size);
+        if let Some(i) = ui.slider {
+            if let Some(Row { kind: Kind::Slider(_, set), .. }) = rows(ui.tab).get(i) {
+                set(&self.state, slider_value(row_rect(p, i, ui.scroll), m[0]));
+            }
+        } else {
+            let max = max_scroll(p, rows(ui.tab).len());
+            ui.scroll = (ui.scroll - dy).clamp(0.0, max);
+        }
+        Flow::Cancel
+    }
+
+    fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
+        if host.mod_screen() != Some(ID) { return Flow::Continue; }
+        let m = event.screen.mouse;
+        if event.button != 0 { return Flow::Cancel; }
+        let Ok(mut ui) = self.ui.lock() else { return Flow::Cancel };
+        let was_slider = ui.slider.take().is_some();
+        if !was_slider && ui.press && ui.moved < 4.0 { self.tap(&mut ui, m); }
+        ui.press = false;
+        Flow::Cancel
+    }
+
+    fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
+        if host.mod_screen() != Some(ID) { return Flow::Continue; }
+        let dy = event.scroll[1] as f32;
+        let Ok(mut ui) = self.ui.lock() else { return Flow::Cancel };
+        let max = max_scroll(panel(ui.size), rows(ui.tab).len());
+        ui.scroll = (ui.scroll - dy * 12.0).clamp(0.0, max);
+        Flow::Cancel
     }
 
     /// CustomFog: blend the computed fog colour toward LunaVisuals orange.
