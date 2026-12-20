@@ -1,9 +1,9 @@
-name: build-lunavisuals-mod
+name: build-lunavisuals-smod
 on:
   workflow_dispatch:
     inputs:
-      horizon:
-        description: "Exact 40-char Horizon commit your Starling build uses (leave empty = tool default / current Nightly)"
+      sunrise:
+        description: "Sunrise build your Starling uses (full commit). Empty = current Nightly"
         required: false
         default: ""
 jobs:
@@ -12,30 +12,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install the Horizon mod tool
-        run: cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
-      - name: Scaffold a native mod (the tool writes the correct manifest + SDK pin)
+      - name: Install the Sunrise mod tool
+        run: cargo install --locked --git https://github.com/sunrise-org/sunrise cargo-sunrise-mod
+      - name: Scaffold a native mod (tool writes the manifest + SDK pin)
         run: |
-          if [ -n "${{ inputs.horizon }}" ]; then H="--horizon ${{ inputs.horizon }}"; fi
-          cargo horizon-mod new lunavisuals --template native $H
+          if [ -n "${{ inputs.sunrise }}" ]; then S="--sunrise ${{ inputs.sunrise }}"; fi
+          cargo sunrise-mod new lunavisuals --template native $S
       - name: Drop in LunaVisuals source
         run: cp mod/src/lib.rs lunavisuals/src/lib.rs
-      - name: Build .hmod
+      - name: Check
         working-directory: lunavisuals
-        run: cargo horizon-mod build
+        run: cargo sunrise-mod check
+      - name: Build .smod
+        working-directory: lunavisuals
+        run: cargo sunrise-mod build --verbose
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lunavisuals-hmod
-          path: |
-            lunavisuals/target/horizon-mod/*.hmod
-            lunavisuals/target/horizon-mod/native/*/build.log
-      # The pinned SDK's real API source, so event fields / host methods can be checked exactly.
-      - name: Pack SDK API source
+          name: lunavisuals-smod
+          path: lunavisuals/target/sunrise-mod/*.smod
+      - name: Pack SDK API source (to verify signatures)
         if: always()
-        run: tar czf sdk-api.tgz -C lunavisuals/.horizon sdk || true
+        run: tar czf sdk-api.tgz -C lunavisuals/.sunrise sdk || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: horizon-sdk-api
+          name: sunrise-sdk-api
           path: sdk-api.tgz
