@@ -1,19 +1,41 @@
-name: build-smod
-on: workflow_dispatch
+name: build-lunavisuals-mod
+on:
+  workflow_dispatch:
+    inputs:
+      horizon:
+        description: "Exact 40-char Horizon commit your Starling build uses (leave empty = tool default / current Nightly)"
+        required: false
+        default: ""
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo install --locked --git https://github.com/sunrise-org/sunrise cargo-sunrise-mod
-      - run: cargo sunrise-mod new luna_visuals --template native
-      - run: |
-          unzip -o luna_visuals_smod.zip -d /tmp/lv
-          cp "$(find /tmp/lv -name lib.rs | head -1)" luna_visuals/src/lib.rs
-          cp -r "$(find /tmp/lv -type d -name assets | head -1)" luna_visuals/
-      - working-directory: luna_visuals
-        run: cargo sunrise-mod build
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the Horizon mod tool
+        run: cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
+      - name: Scaffold a native mod (the tool writes the correct manifest + SDK pin)
+        run: |
+          if [ -n "${{ inputs.horizon }}" ]; then H="--horizon ${{ inputs.horizon }}"; fi
+          cargo horizon-mod new lunavisuals --template native $H
+      - name: Drop in LunaVisuals source
+        run: cp mod/src/lib.rs lunavisuals/src/lib.rs
+      - name: Build .hmod
+        working-directory: lunavisuals
+        run: cargo horizon-mod build
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: luna_visuals_smod
-          path: luna_visuals/target/sunrise-mod/*.smod
+          name: lunavisuals-hmod
+          path: |
+            lunavisuals/target/horizon-mod/*.hmod
+            lunavisuals/target/horizon-mod/native/*/build.log
+      # The pinned SDK's real API source, so event fields / host methods can be checked exactly.
+      - name: Pack SDK API source
+        if: always()
+        run: tar czf sdk-api.tgz -C lunavisuals/.horizon sdk || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-sdk-api
+          path: sdk-api.tgz
