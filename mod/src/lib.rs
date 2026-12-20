@@ -235,10 +235,16 @@ impl Hooks for Mod {
         registrar.register_key_mapping(KeyRegistration::new("menu", DEFAULT_KEY));
     }
 
-    /// Closing: the bound key while our screen is open (opening is done in client_tick_pre via consume_click).
+    /// Open/close on the bound key (or the default key, in case the saved binding reads differently).
+    /// A second path next to consume_click in client_tick_pre; either one opens the menu.
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
-        if event.action == KeyAction::Press && host.mod_screen() == Some(ID) && event.key == menu_key(&*host) {
+        if event.action != KeyAction::Press { return; }
+        if event.key != menu_key(&*host) && event.key != DEFAULT_KEY { return; }
+        if host.mod_screen() == Some(ID) {
             host.mod_screen_close(ID);
+        } else if host.playing() {
+            if let Ok(mut ui) = self.ui.lock() { ui.scroll = 0.0; ui.press = false; ui.slider = None; }
+            host.mod_screen_open(ID);
         }
     }
 
@@ -332,9 +338,10 @@ impl Hooks for Mod {
     }
 
     /// Watermark: glass pill with orange glow edge, crescent logo and name.
-    fn render_gui_post(&self, _: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         if !self.state.watermark.load(Relaxed) { return; }
         let d = &mut *event.draw;
+        let key_hint = pretty_key(&menu_key(host));
         let (x, y, label) = (6.0_f32, 6.0_f32, "LunaVisuals");
         let (w, h) = (d.text_width(label) + 30.0, 18.0_f32);
         for i in (1..=3).rev() {
@@ -345,5 +352,6 @@ impl Hooks for Mod {
         d.fill([x, y + h - 1.0, w, 1.0], ORANGE);
         crescent(d, x + 10.0, y + h * 0.5, 6.0, AMBER);
         d.text(label, [x + 22.0, y + 5.0], TEXT, true);
+        d.text_scaled(&format!("menu: {key_hint}"), [x + 2.0, y + h + 3.0], 0.7, AMBER, true);
     }
 }
