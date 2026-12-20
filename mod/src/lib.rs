@@ -20,7 +20,7 @@ use std::sync::{
 };
 
 const ID: &str = "lunavisuals";
-const DEFAULT_KEY: &str = "key.keyboard.right.shift";
+const DEFAULT_KEY: &str = "key.keyboard.f7";
 
 // ---- palette (0xAARRGGBB) ----
 const ORANGE: u32 = 0xFFFF_6B00; // #FF6B00
@@ -235,20 +235,20 @@ impl Hooks for Mod {
         registrar.register_key_mapping(KeyRegistration::new("menu", DEFAULT_KEY));
     }
 
-    /// Press the bound key to open the menu (and again to close it).
+    /// Closing: the bound key while our screen is open (opening is done in client_tick_pre via consume_click).
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
-        if event.action != KeyAction::Press || event.key != menu_key(&*host) { return; }
-        if host.mod_screen() == Some(ID) {
+        if event.action == KeyAction::Press && host.mod_screen() == Some(ID) && event.key == menu_key(&*host) {
             host.mod_screen_close(ID);
-        } else if host.playing() {
-            if let Ok(mut ui) = self.ui.lock() { ui.scroll = 0.0; ui.press = false; ui.slider = None; }
-            host.mod_screen_open(ID);
         }
     }
 
-    /// Screen hooks only see `&dyn ClientHost`, so they ask for the close here.
+    /// Opening: the documented way to read a mod's key mapping. It also fires for Starling's on-screen custom buttons.
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
         if self.close.swap(false, Relaxed) && host.mod_screen() == Some(ID) { host.mod_screen_close(ID); }
+        if host.playing() && host.consume_click(ID, "menu") {
+            if let Ok(mut ui) = self.ui.lock() { ui.scroll = 0.0; ui.press = false; ui.slider = None; }
+            host.mod_screen_open(ID);
+        }
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
