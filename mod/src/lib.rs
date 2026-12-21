@@ -117,7 +117,10 @@ fn content(p: [f32; 4]) -> (f32, f32) { (p[1] + HEADER + TAB_H + 4.0, p[1] + p[3
 fn inside(m: [f32; 2], r: [f32; 4]) -> bool { m[0] >= r[0] && m[0] <= r[0] + r[2] && m[1] >= r[1] && m[1] <= r[1] + r[3] }
 
 fn menu_key(host: &dyn ClientHost) -> String {
-    host.mod_key(ID, "menu").map(|(k, _)| k).unwrap_or_else(|| DEFAULT_KEY.to_owned())
+    host.mod_key_mapping(ID, "menu")
+        .ok()
+        .and_then(|m| m.binding(host).ok().map(|(k, _)| k.to_owned()))
+        .unwrap_or_else(|| DEFAULT_KEY.to_owned())
 }
 fn pretty_key(k: &str) -> String { k.trim_start_matches("key.keyboard.").trim_start_matches("key.").replace('.', " ").to_uppercase() }
 
@@ -239,7 +242,8 @@ impl Hooks for Mod {
     /// A second path next to consume_click in client_tick_pre; either one opens the menu.
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
         if event.action != KeyAction::Press { return; }
-        if event.key != menu_key(&*host) && event.key != DEFAULT_KEY { return; }
+        let k = event.key.to_string();
+        if k != menu_key(&*host) && k != DEFAULT_KEY && k != "key.keyboard.right.shift" { return; }
         if host.mod_screen() == Some(ID) {
             host.mod_screen_close(ID);
         } else if host.playing() {
@@ -251,7 +255,12 @@ impl Hooks for Mod {
     /// Opening: the documented way to read a mod's key mapping. It also fires for Starling's on-screen custom buttons.
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
         if self.close.swap(false, Relaxed) && host.mod_screen() == Some(ID) { host.mod_screen_close(ID); }
-        if host.playing() && host.consume_click(ID, "menu") {
+        let clicked = host.playing()
+            && match host.mod_key_mapping(ID, "menu") {
+                Ok(m) => matches!(m.consume_click(host), Ok(true)),
+                Err(_) => false,
+            };
+        if clicked {
             if let Ok(mut ui) = self.ui.lock() { ui.scroll = 0.0; ui.press = false; ui.slider = None; }
             host.mod_screen_open(ID);
         }
@@ -342,7 +351,7 @@ impl Hooks for Mod {
         if !self.state.watermark.load(Relaxed) { return; }
         let d = &mut *event.draw;
         let key_hint = pretty_key(&menu_key(host));
-        let (x, y, label) = (6.0_f32, 6.0_f32, "LunaVisuals");
+        let (x, y, label) = (6.0_f32, 44.0_f32, "LunaVisuals");
         let (w, h) = (d.text_width(label) + 30.0, 18.0_f32);
         for i in (1..=3).rev() {
             let e = i as f32;
