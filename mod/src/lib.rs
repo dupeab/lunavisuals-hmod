@@ -12,7 +12,7 @@ use mod_api::{
     self, ClientHost, ClientTickPreEvent, ComputeFogColorEvent, DrawContext, EntityOutlineEvent, Flow, Hooks,
     InputKeyEvent, KeyAction, KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent,
-    ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
+    ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, ScreenClosingEvent,
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -116,9 +116,17 @@ fn panel(size: [f32; 2]) -> [f32; 4] {
 fn content(p: [f32; 4]) -> (f32, f32) { (p[1] + HEADER + TAB_H + 4.0, p[1] + p[3] - 6.0) } // top, bottom
 fn inside(m: [f32; 2], r: [f32; 4]) -> bool { m[0] >= r[0] && m[0] <= r[0] + r[2] && m[1] >= r[1] && m[1] <= r[1] + r[3] }
 
-/// The key shown in the menu. (Reading a rebound key differs between Sunrise builds, so the mod listens for
-/// its default key and Right Shift directly and does not read the Controls binding.)
-fn menu_key(_: &dyn ClientHost) -> String { DEFAULT_KEY.to_owned() }
+const PAUSE_BUTTON: [f32; 4] = [6.0, 6.0, 86.0, 20.0];
+const SHIFT: &str = "key.keyboard.right.shift";
+
+fn menu_key(host: &dyn ClientHost) -> String {
+    let Some((key, mods)) = host.mod_key(ID, "menu") else { return DEFAULT_KEY.into() };
+    let mut label = String::new();
+    if mods.bits & 2 != 0 { label.push_str("Ctrl+"); }
+    if mods.bits & 4 != 0 { label.push_str("Alt+"); }
+    if mods.bits & 1 != 0 { label.push_str("Shift+"); }
+    label + &pretty_key(&key)
+}
 fn pretty_key(k: &str) -> String { k.trim_start_matches("key.keyboard.").trim_start_matches("key.").replace('.', " ").to_uppercase() }
 
 fn ctext(d: &mut dyn DrawContext, s: &str, cx: f32, y: f32, col: u32) {
@@ -139,7 +147,12 @@ fn crescent(d: &mut dyn DrawContext, cx: f32, cy: f32, r: f32, col: u32) {
 
 // ---------------------------------------------------------------- the mod
 #[derive(Default)]
-struct Mod { state: State, ui: Mutex<Ui>, close: AtomicBool }
+struct Mod { state: State, ui: Mutex<Ui>, close: AtomicBool,
+    pending: AtomicBool,
+    held: AtomicBool,
+    overlay: AtomicBool,
+    refused: AtomicBool,
+}
 
 fn row_rect(p: [f32; 4], i: usize, scroll: f32) -> [f32; 4] {
     let (top, _) = content(p);
@@ -150,6 +163,19 @@ fn slider_value(r: [f32; 4], mx: f32) -> f32 { ((mx - (r[0] + 8.0)) / (r[2] - 16
 fn slider_track(r: [f32; 4]) -> [f32; 4] { [r[0] + 8.0, r[1] + 17.0, r[2] - 16.0, 4.0] }
 
 impl Mod {
+    fn visible(&self, host: &dyn ClientHost, screen: &str) -> bool {
+        (screen == "paused" && self.overlay.load(Relaxed)) || host.mod_screen() == Some(ID)
+    }
+
+    fn reset_input(&self) {
+        if let Ok(mut ui) = self.ui.lock() {
+            ui.scroll = 0.0;
+            ui.press = false;
+            ui.slider = None;
+            ui.moved = 0.0;
+        }
+    }
+
     fn tap(&self, ui: &mut Ui, m: [f32; 2]) {
         let p = panel(ui.size);
         if !inside(m, p) { self.close.store(true, Relaxed); return; }
@@ -182,7 +208,7 @@ impl Mod {
         d.fill_gradient(p, GLASS_TOP, GLASS_BOT);
         crescent(d, p[0] + 12.0, p[1] + HEADER * 0.5, 6.0, AMBER);
         d.text("LunaVisuals", [p[0] + 24.0, p[1] + 7.0], TEXT, true);
-        let hint = format!("{} closes", pretty_key(&menu_key(host)));
+        let hint = String::from("Tap outside to close");
         let hw = d.text_width(&hint) * 0.7;
         d.text_scaled(&hint, [p[0] + p[2] - hw - 6.0, p[1] + 9.0], 0.7, DIM, false);
 
@@ -235,26 +261,51 @@ impl Hooks for Mod {
         registrar.register_key_mapping(KeyRegistration::new("menu", DEFAULT_KEY));
     }
 
-    /// Open/close the menu on F7 (the registered default) or Right Shift (a Touch Controls button can send either).
+    // Coalesce physical events and mapping clicks before changing screens.
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
         if event.action != KeyAction::Press { return; }
-        let k = event.key.to_string();
-        if k != DEFAULT_KEY && k != "key.keyboard.right.shift" { return; }
-        if host.mod_screen() == Some(ID) {
-            host.mod_screen_close(ID);
-        } else if host.playing() {
-            if let Ok(mut ui) = self.ui.lock() { ui.scroll = 0.0; ui.press = false; ui.slider = None; }
-            host.mod_screen_open(ID);
+        let matches_menu = match host.mod_key(ID, "menu") {
+            Some((key, mods)) => key != "key.keyboard.unknown" && event.key == key.as_str()
+                && (event.modifiers & mods.bits) == mods.bits,
+            None => event.key == DEFAULT_KEY,
+        };
+        if (matches_menu || event.key == SHIFT) && (host.playing() || host.mod_screen() == Some(ID)) {
+            self.pending.store(true, Relaxed);
         }
     }
 
-    /// Screen hooks only see `&dyn ClientHost`, so they ask for the close here.
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
-        if self.close.swap(false, Relaxed) && host.mod_screen() == Some(ID) { host.mod_screen_close(ID); }
+        let clicked = host.consume_click(ID, "menu");
+        let down = host.is_down(ID, "menu") || host.is_key_down(SHIFT);
+        let was_down = self.held.swap(down, Relaxed);
+        let pressed = self.pending.swap(false, Relaxed) || (!was_down && (clicked || down));
+        if self.close.swap(false, Relaxed) {
+            self.overlay.store(false, Relaxed);
+            if host.mod_screen() == Some(ID) { host.mod_screen_close(ID); }
+            return;
+        }
+        if !pressed { return; }
+        if host.mod_screen() == Some(ID) {
+            host.mod_screen_close(ID);
+        } else if host.playing() {
+            self.reset_input();
+            self.refused.store(!host.mod_screen_open(ID), Relaxed);
+        }
+    }
+
+    fn screen_closing(&self, _: &dyn ClientHost, event: &mut ScreenClosingEvent<'_>) {
+        if event.screen.id == "paused" { self.overlay.store(false, Relaxed); }
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
-        if host.mod_screen() != Some(ID) { return; }
+        if event.screen.id == "paused" && !self.overlay.load(Relaxed) {
+            let d = &mut *event.draw;
+            d.fill(PAUSE_BUTTON, GLASS_TOP);
+            d.fill([6.0, 24.0, 86.0, 2.0], ORANGE);
+            ctext(d, "LunaVisuals", 49.0, 12.0, TEXT);
+            return;
+        }
+        if !self.visible(host, event.screen.id) { return; }
         let d: &mut dyn DrawContext = &mut *event.draw;
         let Ok(mut ui) = self.ui.lock() else { return };
         ui.size = d.size();
@@ -262,7 +313,14 @@ impl Hooks for Mod {
     }
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
-        if host.mod_screen() != Some(ID) { return Flow::Continue; }
+        if event.screen.id == "paused" && !self.overlay.load(Relaxed)
+            && event.button == 0 && inside(event.screen.mouse, PAUSE_BUTTON) {
+            self.reset_input();
+            self.overlay.store(true, Relaxed);
+            self.refused.store(false, Relaxed);
+            return Flow::Cancel;
+        }
+        if !self.visible(host, event.screen.id) { return Flow::Continue; }
         let m = event.screen.mouse;
         if event.button != 0 { return Flow::Cancel; }
         let Ok(mut ui) = self.ui.lock() else { return Flow::Cancel };
@@ -284,7 +342,7 @@ impl Hooks for Mod {
     }
 
     fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
-        if host.mod_screen() != Some(ID) { return Flow::Continue; }
+        if !self.visible(host, event.screen.id) { return Flow::Continue; }
         let (m, dx, dy) = (event.screen.mouse, event.delta[0] as f32, event.delta[1] as f32);
         let Ok(mut ui) = self.ui.lock() else { return Flow::Cancel };
         ui.moved += dx.abs() + dy.abs();
@@ -301,7 +359,7 @@ impl Hooks for Mod {
     }
 
     fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
-        if host.mod_screen() != Some(ID) { return Flow::Continue; }
+        if !self.visible(host, event.screen.id) { return Flow::Continue; }
         let m = event.screen.mouse;
         if event.button != 0 { return Flow::Cancel; }
         let Ok(mut ui) = self.ui.lock() else { return Flow::Cancel };
@@ -312,7 +370,7 @@ impl Hooks for Mod {
     }
 
     fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
-        if host.mod_screen() != Some(ID) { return Flow::Continue; }
+        if !self.visible(host, event.screen.id) { return Flow::Continue; }
         let dy = event.scroll[1] as f32;
         let Ok(mut ui) = self.ui.lock() else { return Flow::Cancel };
         let max = max_scroll(panel(ui.size), rows(ui.tab).len());
@@ -335,6 +393,9 @@ impl Hooks for Mod {
 
     /// Watermark: glass pill with orange glow edge, crescent logo and name.
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        if self.refused.load(Relaxed) {
+            event.draw.text("Menu blocked - use Pause > LunaVisuals", [6.0, 78.0], AMBER, true);
+        }
         if !self.state.watermark.load(Relaxed) { return; }
         let d = &mut *event.draw;
         let key_hint = pretty_key(&menu_key(host));
@@ -348,6 +409,6 @@ impl Hooks for Mod {
         d.fill([x, y + h - 1.0, w, 1.0], ORANGE);
         crescent(d, x + 10.0, y + h * 0.5, 6.0, AMBER);
         d.text(label, [x + 22.0, y + 5.0], TEXT, true);
-        d.text_scaled(&format!("menu: {key_hint}"), [x + 2.0, y + h + 3.0], 0.7, AMBER, true);
+        d.text_scaled(&format!("menu: {key_hint} / Pause"), [x + 2.0, y + h + 3.0], 0.7, AMBER, true);
     }
 }
