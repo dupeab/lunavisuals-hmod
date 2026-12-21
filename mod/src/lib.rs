@@ -1,6 +1,6 @@
 //! LunaVisuals for Starling (Sunrise mod API, `.smod`).
 //!
-//! * A rebindable "Open menu" key (default Right Shift) registered in Options > Controls. On a phone, add a
+//! * An "Open menu" key (F7, or Right Shift) registered in Options > Controls. On a phone, add a
 //!   Custom Button in Starling's Touch Controls that holds/toggles this mod's key.
 //! * A touch-friendly menu screen: tabs (Visuals / World / Combat / HUD / Settings), tap toggles, drag sliders,
 //!   swipe to scroll. Drawn in `screen_render_post`, driven by the `screen_mouse_*_pre` hooks (the API of the
@@ -116,12 +116,9 @@ fn panel(size: [f32; 2]) -> [f32; 4] {
 fn content(p: [f32; 4]) -> (f32, f32) { (p[1] + HEADER + TAB_H + 4.0, p[1] + p[3] - 6.0) } // top, bottom
 fn inside(m: [f32; 2], r: [f32; 4]) -> bool { m[0] >= r[0] && m[0] <= r[0] + r[2] && m[1] >= r[1] && m[1] <= r[1] + r[3] }
 
-fn menu_key(host: &dyn ClientHost) -> String {
-    host.mod_key_mapping(ID, "menu")
-        .ok()
-        .and_then(|m| m.binding(host).ok().map(|(k, _)| k.to_owned()))
-        .unwrap_or_else(|| DEFAULT_KEY.to_owned())
-}
+/// The key shown in the menu. (Reading a rebound key differs between Sunrise builds, so the mod listens for
+/// its default key and Right Shift directly and does not read the Controls binding.)
+fn menu_key(_: &dyn ClientHost) -> String { DEFAULT_KEY.to_owned() }
 fn pretty_key(k: &str) -> String { k.trim_start_matches("key.keyboard.").trim_start_matches("key.").replace('.', " ").to_uppercase() }
 
 fn ctext(d: &mut dyn DrawContext, s: &str, cx: f32, y: f32, col: u32) {
@@ -238,12 +235,11 @@ impl Hooks for Mod {
         registrar.register_key_mapping(KeyRegistration::new("menu", DEFAULT_KEY));
     }
 
-    /// Open/close on the bound key (or the default key, in case the saved binding reads differently).
-    /// A second path next to consume_click in client_tick_pre; either one opens the menu.
+    /// Open/close the menu on F7 (the registered default) or Right Shift (a Touch Controls button can send either).
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
         if event.action != KeyAction::Press { return; }
         let k = event.key.to_string();
-        if k != menu_key(&*host) && k != DEFAULT_KEY && k != "key.keyboard.right.shift" { return; }
+        if k != DEFAULT_KEY && k != "key.keyboard.right.shift" { return; }
         if host.mod_screen() == Some(ID) {
             host.mod_screen_close(ID);
         } else if host.playing() {
@@ -252,18 +248,9 @@ impl Hooks for Mod {
         }
     }
 
-    /// Opening: the documented way to read a mod's key mapping. It also fires for Starling's on-screen custom buttons.
+    /// Screen hooks only see `&dyn ClientHost`, so they ask for the close here.
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
         if self.close.swap(false, Relaxed) && host.mod_screen() == Some(ID) { host.mod_screen_close(ID); }
-        let clicked = host.playing()
-            && match host.mod_key_mapping(ID, "menu") {
-                Ok(m) => matches!(m.consume_click(host), Ok(true)),
-                Err(_) => false,
-            };
-        if clicked {
-            if let Ok(mut ui) = self.ui.lock() { ui.scroll = 0.0; ui.press = false; ui.slider = None; }
-            host.mod_screen_open(ID);
-        }
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
