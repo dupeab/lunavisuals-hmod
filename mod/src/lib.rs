@@ -116,18 +116,8 @@ fn panel(size: [f32; 2]) -> [f32; 4] {
 fn content(p: [f32; 4]) -> (f32, f32) { (p[1] + HEADER + TAB_H + 4.0, p[1] + p[3] - 6.0) } // top, bottom
 fn inside(m: [f32; 2], r: [f32; 4]) -> bool { m[0] >= r[0] && m[0] <= r[0] + r[2] && m[1] >= r[1] && m[1] <= r[1] + r[3] }
 
-const PAUSE_BUTTON: [f32; 4] = [6.0, 6.0, 86.0, 20.0];
+const PAUSE_BUTTON: [f32; 4] = [6.0, 44.0, 86.0, 20.0];
 const SHIFT: &str = "key.keyboard.right.shift";
-
-fn menu_key(host: &dyn ClientHost) -> String {
-    let Some((key, mods)) = host.mod_key(ID, "menu") else { return DEFAULT_KEY.into() };
-    let mut label = String::new();
-    if mods.bits & 2 != 0 { label.push_str("Ctrl+"); }
-    if mods.bits & 4 != 0 { label.push_str("Alt+"); }
-    if mods.bits & 1 != 0 { label.push_str("Shift+"); }
-    label + &pretty_key(&key)
-}
-fn pretty_key(k: &str) -> String { k.trim_start_matches("key.keyboard.").trim_start_matches("key.").replace('.', " ").to_uppercase() }
 
 fn ctext(d: &mut dyn DrawContext, s: &str, cx: f32, y: f32, col: u32) {
     let w = d.text_width(s);
@@ -196,7 +186,7 @@ impl Mod {
         }
     }
 
-    fn draw_menu(&self, host: &dyn ClientHost, d: &mut dyn DrawContext, ui: &Ui) {
+    fn draw_menu(&self, _host: &dyn ClientHost, d: &mut dyn DrawContext, ui: &Ui) {
         let size = ui.size;
         let p = panel(size);
         d.fill([0.0, 0.0, size[0], size[1]], 0x7000_0000); // dim the world
@@ -247,7 +237,7 @@ impl Mod {
                     d.text_scaled(&s, [r[0] + r[2] - sw - 6.0, r[1] + 4.0], 0.8, AMBER, false);
                 }
                 Kind::Soon => d.text_scaled(&format!("{} - soon", row.desc), [r[0] + 6.0, r[1] + 14.0], 0.7, DIM, false),
-                Kind::Info => d.text(&pretty_key(&menu_key(host)), [r[0] + 6.0, r[1] + 14.0], AMBER, false),
+                Kind::Info => d.text("F7 / RShift", [r[0] + 6.0, r[1] + 14.0], AMBER, false),
                 Kind::Reset => d.text_scaled(row.desc, [r[0] + 6.0, r[1] + 14.0], 0.7, DIM, false),
             }
         }
@@ -256,29 +246,24 @@ impl Mod {
 
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
-    /// The rebindable "open menu" key; it shows up in Options > Controls (and Starling's custom buttons can hold it).
+    /// Register the default key for Controls. This build listens for fixed physical keys.
     fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
         registrar.register_key_mapping(KeyRegistration::new("menu", DEFAULT_KEY));
     }
 
-    // Coalesce physical events and mapping clicks before changing screens.
+    // Coalesce key events and held-key polling before changing screens.
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
         if event.action != KeyAction::Press { return; }
-        let matches_menu = match host.mod_key(ID, "menu") {
-            Some((key, mods)) => key != "key.keyboard.unknown" && event.key == key.as_str()
-                && (event.modifiers & mods.bits) == mods.bits,
-            None => event.key == DEFAULT_KEY,
-        };
-        if (matches_menu || event.key == SHIFT) && (host.playing() || host.mod_screen() == Some(ID)) {
+        if (event.key == DEFAULT_KEY || event.key == SHIFT)
+            && (host.playing() || host.mod_screen() == Some(ID)) {
             self.pending.store(true, Relaxed);
         }
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
-        let clicked = host.consume_click(ID, "menu");
-        let down = host.is_down(ID, "menu") || host.is_key_down(SHIFT);
+        let down = host.is_key_down(DEFAULT_KEY) || host.is_key_down(SHIFT);
         let was_down = self.held.swap(down, Relaxed);
-        let pressed = self.pending.swap(false, Relaxed) || (!was_down && (clicked || down));
+        let pressed = self.pending.swap(false, Relaxed) || (!was_down && down);
         if self.close.swap(false, Relaxed) {
             self.overlay.store(false, Relaxed);
             if host.mod_screen() == Some(ID) { host.mod_screen_close(ID); }
@@ -301,8 +286,8 @@ impl Hooks for Mod {
         if event.screen.id == "paused" && !self.overlay.load(Relaxed) {
             let d = &mut *event.draw;
             d.fill(PAUSE_BUTTON, GLASS_TOP);
-            d.fill([6.0, 24.0, 86.0, 2.0], ORANGE);
-            ctext(d, "LunaVisuals", 49.0, 12.0, TEXT);
+            d.fill([6.0, 62.0, 86.0, 2.0], ORANGE);
+            ctext(d, "LunaVisuals", 49.0, 50.0, TEXT);
             return;
         }
         if !self.visible(host, event.screen.id) { return; }
@@ -392,13 +377,13 @@ impl Hooks for Mod {
     }
 
     /// Watermark: glass pill with orange glow edge, crescent logo and name.
-    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+    fn render_gui_post(&self, _host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         if self.refused.load(Relaxed) {
             event.draw.text("Menu blocked - use Pause > LunaVisuals", [6.0, 78.0], AMBER, true);
         }
         if !self.state.watermark.load(Relaxed) { return; }
         let d = &mut *event.draw;
-        let key_hint = pretty_key(&menu_key(host));
+        let key_hint = "F7 / RShift";
         let (x, y, label) = (6.0_f32, 44.0_f32, "LunaVisuals");
         let (w, h) = (d.text_width(label) + 30.0, 18.0_f32);
         for i in (1..=3).rev() {
