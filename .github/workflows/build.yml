@@ -24,7 +24,7 @@ jobs:
         run: cargo sunrise-mod check
       - name: Build .smod
         working-directory: lunavisuals
-        run: cargo sunrise-mod build --verbose
+        run: cargo sunrise-mod build
       - uses: actions/upload-artifact@v4
         if: always()
         with:
